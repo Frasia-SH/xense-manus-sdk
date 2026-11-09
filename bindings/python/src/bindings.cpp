@@ -7,6 +7,7 @@
 #include <cstring>
 #include <algorithm>
 #include <stdexcept>
+#include <cmath>
 
 namespace py = pybind11;
 using namespace manus_glove;
@@ -25,6 +26,22 @@ py::array_t<float> SnapshotToArray(const SkeletonSnapshot& p_Snap)
         std::memcpy(t_Arr.mutable_data(), p_Snap.data.data(),
                     static_cast<size_t>(t_Rows) * t_Cols * sizeof(float));
     return t_Arr;
+}
+
+py::dict SnapshotToDict(const SkeletonSnapshot& s)
+{
+    py::dict d;
+    d["skeleton"] = SnapshotToArray(s);
+    d["sequence"] = s.sequence;
+    d["host_arrival_ns"] = s.hostArrivalNs;
+    d["host_clock_domain"] = "host_monotonic";
+    d["source_timestamp_raw"] = s.sourceTimestampRaw;
+    d["source_clock_domain"] = "manus_sdk_compressed_timestamp";
+    d["source_timestamp_ns"] = py::none();
+    d["tracking_valid"] = py::none(); // RawSkeletonInfo exposes no tracking quality flag.
+    d["valid"] = s.valid;
+    d["glove_id"] = s.gloveId;
+    return d;
 }
 
 } // namespace
@@ -78,6 +95,44 @@ PYBIND11_MODULE(manus_glove, m)
              },
              py::arg("side"),
              "Latest raw skeleton for one hand ('left'|'right') as (N,10) float array.")
+        .def("get_raw_skeleton_snapshot", [](ManusGlove& self, const std::string& side) {
+            return SnapshotToDict(self.GetRawSkeleton(side));
+        }, py::arg("side"), "Atomic skeleton and callback provenance; reading does not advance sequence.")
+        .def("get_recording_diagnostics", [](ManusGlove& self) {
+            py::dict d;
+            d["events_dropped"] = self.SkeletonEventsDropped();
+            return d;
+        })
+        .def("set_recording_enabled", &ManusGlove::SetRecordingEnabled, py::arg("enabled"))
+        .def("drain_recording_events", [](ManusGlove& self) {
+            py::list out;
+            for (const auto& event : self.DrainSkeletonEvents()) {
+                py::dict d;
+                d["stream"] = "manus." + event.side;
+                d["event"] = "raw_skeleton";
+                d["clock_domain"] = "host_monotonic";
+                d["timestamp_ns"] = event.snapshot.hostArrivalNs;
+                d["sequence"] = event.snapshot.sequence;
+                auto payload = SnapshotToDict(event.snapshot);
+                // Keep a failed source inspectable in strict JSON sidecars.
+                py::list rows;
+                size_t nonfinite = 0;
+                for (int row = 0; row < event.snapshot.rows; ++row) {
+                    py::list values;
+                    for (int col = 0; col < event.snapshot.cols; ++col) {
+                        const float value = event.snapshot.data[row * event.snapshot.cols + col];
+                        if (std::isfinite(value)) values.append(value);
+                        else { values.append(py::none()); ++nonfinite; }
+                    }
+                    rows.append(values);
+                }
+                payload["skeleton"] = rows;
+                payload["nonfinite_values"] = nonfinite;
+                d["payload"] = payload;
+                out.append(d);
+            }
+            return out;
+        })
         // Both hands at once -> dict {'left': (N,10), 'right': (N,10)}
         .def("get_raw_skeleton_both",
              [](ManusGlove& self) {

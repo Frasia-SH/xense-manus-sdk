@@ -12,6 +12,7 @@
 #include "ManusSDK.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -31,6 +32,15 @@ struct SkeletonSnapshot
     int cols = 10;
     uint32_t gloveId = 0;
     bool valid = false; ///< false if no data for this hand yet
+    uint64_t sequence = 0; ///< per-side SDK callback publication, never a Python read
+    uint64_t hostArrivalNs = 0; ///< Linux CLOCK_MONOTONIC at callback entry
+    uint64_t sourceTimestampRaw = 0; ///< opaque ManusTimestamp, NOT nanoseconds
+};
+
+struct SkeletonEvent
+{
+    std::string side;
+    SkeletonSnapshot snapshot;
 };
 
 /// @brief Static per-node hierarchy info (fetched once after connect).
@@ -95,6 +105,9 @@ public:
 
     /// @brief Latest raw skeleton for one hand. p_Side: "left" or "right".
     SkeletonSnapshot GetRawSkeleton(const std::string& p_Side);
+    std::vector<SkeletonEvent> DrainSkeletonEvents();
+    void SetRecordingEnabled(bool enabled);
+    uint64_t SkeletonEventsDropped() const { return m_SkeletonEventsDropped.load(); }
 
     /// @brief Latest merged ergonomics for both hands: 40 floats.
     /// Layout matches ErgonomicsDataType: [0..19] left, [20..39] right.
@@ -163,6 +176,11 @@ private:
     SkeletonSnapshot m_LeftSkeleton;
     SkeletonSnapshot m_RightSkeleton;
     uint64_t m_RawSkeletonFrameCount = 0;
+    static constexpr size_t kMaxSkeletonEvents = 256;
+    std::mutex m_SkeletonEventsMutex;
+    std::deque<SkeletonEvent> m_SkeletonEvents;
+    std::atomic<uint64_t> m_SkeletonEventsDropped{0};
+    std::atomic<bool> m_RecordingEnabled{true};
 
     // Ergonomics, per-side 40-arrays (each glove fills its own half).
     std::mutex m_ErgoMutex;

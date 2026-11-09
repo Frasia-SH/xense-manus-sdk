@@ -1,4 +1,5 @@
 #include "ManusGlove.hpp"
+#include <time.h>
 
 #include <chrono>
 #include <algorithm>
@@ -524,6 +525,11 @@ void ManusGlove::OnRawSkeletonStreamCallback(const SkeletonStreamInfo* const p_I
 {
     if (!s_Instance || p_Info == nullptr)
         return;
+    // Explicitly the same Linux clock as Python time.monotonic_ns(), not a
+    // std::chrono epoch assumption or a hardware capture timestamp.
+    timespec t_Arrival{};
+    clock_gettime(CLOCK_MONOTONIC, &t_Arrival);
+    const uint64_t t_ArrivalNs = static_cast<uint64_t>(t_Arrival.tv_sec) * 1000000000ULL + t_Arrival.tv_nsec;
 
     // Resolve side ids once for this callback.
     uint32_t t_LeftId, t_RightId;
@@ -548,7 +554,9 @@ void ManusGlove::OnRawSkeletonStreamCallback(const SkeletonStreamInfo* const p_I
         t_Snap.rows = static_cast<int>(t_SkelInfo.nodesCount);
         t_Snap.cols = 10;
         t_Snap.gloveId = t_SkelInfo.gloveId;
-        t_Snap.valid = true;
+        t_Snap.valid = t_SkelInfo.nodesCount > 0;
+        t_Snap.hostArrivalNs = static_cast<uint64_t>(t_ArrivalNs);
+        t_Snap.sourceTimestampRaw = t_SkelInfo.publishTime.time;
         t_Snap.data.reserve(static_cast<size_t>(t_Snap.rows) * 10);
         for (const SkeletonNode& n : t_Nodes)
         {
@@ -564,16 +572,51 @@ void ManusGlove::OnRawSkeletonStreamCallback(const SkeletonStreamInfo* const p_I
             t_Snap.data.push_back(n.transform.scale.z);
         }
 
-        std::lock_guard<std::mutex> t_Lock(s_Instance->m_SkeletonMutex);
-        s_Instance->m_RawSkeletonFrameCount++;
-        if (t_RightId != 0 && t_SkelInfo.gloveId == t_RightId)
-            s_Instance->m_RightSkeleton = std::move(t_Snap);
-        else if (t_LeftId != 0 && t_SkelInfo.gloveId == t_LeftId)
-            s_Instance->m_LeftSkeleton = std::move(t_Snap);
-        else if (t_LeftId == 0 && t_RightId == 0)
-            // Landscape not resolved yet: stash into left as a fallback so data isn't lost.
-            s_Instance->m_LeftSkeleton = std::move(t_Snap);
+        // Never assign an unresolved glove to a guessed side.
+        const bool t_Right = t_RightId != 0 && t_SkelInfo.gloveId == t_RightId;
+        if (!t_Right && !(t_LeftId != 0 && t_SkelInfo.gloveId == t_LeftId))
+            continue;
+        {
+            std::lock_guard<std::mutex> t_Lock(s_Instance->m_SkeletonMutex);
+            auto& t_Cache = t_Right ? s_Instance->m_RightSkeleton : s_Instance->m_LeftSkeleton;
+            t_Snap.sequence = t_Cache.sequence + 1;
+            t_Cache = t_Snap;
+            s_Instance->m_RawSkeletonFrameCount++;
+        }
+        // Diagnostics never wait for the Python drain and never perform I/O.
+        if (!s_Instance->m_RecordingEnabled.load())
+            continue;
+        std::unique_lock<std::mutex> t_EventLock(s_Instance->m_SkeletonEventsMutex, std::try_to_lock);
+        if (!t_EventLock.owns_lock())
+            s_Instance->m_SkeletonEventsDropped.fetch_add(1);
+        else if (!s_Instance->m_RecordingEnabled.load())
+            continue;
+        else if (s_Instance->m_SkeletonEvents.size() >= kMaxSkeletonEvents)
+            s_Instance->m_SkeletonEventsDropped.fetch_add(1);
+        else
+            s_Instance->m_SkeletonEvents.push_back({t_Right ? "right" : "left", std::move(t_Snap)});
     }
+}
+
+std::vector<SkeletonEvent> ManusGlove::DrainSkeletonEvents()
+{
+    std::lock_guard<std::mutex> t_Lock(m_SkeletonEventsMutex);
+    std::vector<SkeletonEvent> t_Events;
+    t_Events.reserve(m_SkeletonEvents.size());
+    while (!m_SkeletonEvents.empty())
+    {
+        t_Events.push_back(std::move(m_SkeletonEvents.front()));
+        m_SkeletonEvents.pop_front();
+    }
+    return t_Events;
+}
+
+void ManusGlove::SetRecordingEnabled(bool enabled)
+{
+    // Serialized with publication: after disabling returns, no trace producer
+    // can append until enabled again. Source cache updates remain active.
+    std::lock_guard<std::mutex> lock(m_SkeletonEventsMutex);
+    m_RecordingEnabled = enabled;
 }
 
 void ManusGlove::OnErgonomicsStreamCallback(const ErgonomicsStream* const p_Ergo)
