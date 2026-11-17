@@ -84,6 +84,9 @@ PYBIND11_MODULE(manus_glove, m)
                      throw std::invalid_argument("vibration powers must contain 5 values");
                  std::array<float, 5> values{};
                  std::copy(powers.begin(), powers.end(), values.begin());
+                 // Haptics are sent from the control loop; do not block other
+                 // Python threads while Manus Core handles the request.
+                 py::gil_scoped_release release;
                  return self.VibrateFingers(side, values);
              },
              py::arg("side"), py::arg("powers"),
@@ -177,8 +180,12 @@ PYBIND11_MODULE(manus_glove, m)
         // Calibration: Python passes raw .mcal bytes for the given side.
         .def("set_calibration",
              [](ManusGlove& self, const std::string& side, py::bytes data) {
-                 std::string s = data; // copy bytes
+                 std::string s = data; // copy bytes while holding the GIL
                  std::vector<uint8_t> buf(s.begin(), s.end());
+                 // CoreSdk_SetGloveCalibration waits for a Manus Core RPC.
+                 // Holding the GIL here starves every Python thread
+                 // (including robot feedback watchdogs) for the RPC duration.
+                 py::gil_scoped_release release;
                  return self.SetCalibration(side, buf);
              },
              py::arg("side"), py::arg("mcal_bytes"),
