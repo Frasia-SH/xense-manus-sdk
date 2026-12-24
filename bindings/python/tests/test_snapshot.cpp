@@ -15,7 +15,9 @@
 #include <time.h>
 
 static uint64_t generation = 0;
+static uint64_t skeletonReads = 0;
 extern "C" SDKReturnCode __wrap_CoreSdk_GetRawSkeletonInfo(uint32_t, RawSkeletonInfo* info) {
+    ++skeletonReads;
     info->gloveId = 42;
     info->nodesCount = 21;
     info->publishTime.time = generation;
@@ -24,6 +26,7 @@ extern "C" SDKReturnCode __wrap_CoreSdk_GetRawSkeletonInfo(uint32_t, RawSkeleton
 extern "C" SDKReturnCode __wrap_CoreSdk_GetRawSkeletonData(uint32_t, SkeletonNode* nodes, uint32_t count) {
     for (uint32_t i = 0; i < count; ++i) {
         nodes[i] = SkeletonNode{};
+        nodes[i].id = 100 + i;
         nodes[i].transform.position.x = static_cast<float>(generation);
     }
     return SDKReturnCode::SDKReturnCode_Success;
@@ -31,6 +34,8 @@ extern "C" SDKReturnCode __wrap_CoreSdk_GetRawSkeletonData(uint32_t, SkeletonNod
 int main() {
     using manus_glove::ManusGlove;
     ManusGlove glove;
+    // Deliver synthetic callbacks without starting the SDK.
+    ManusGlove::s_Instance = &glove;
     glove.m_RightGloveId = 42;
     SkeletonStreamInfo info{};
     info.skeletonsCount = 1;
@@ -41,6 +46,7 @@ int main() {
     clock_gettime(CLOCK_MONOTONIC, &after);
     auto first = glove.GetRawSkeleton("right");
     assert(first.valid && first.sequence == 1);
+    assert(first.nodeIds[0] == 100 && first.nodeIds[20] == 120);
     assert(first.hostArrivalNs >= static_cast<uint64_t>(before.tv_sec) * 1000000000ULL + before.tv_nsec);
     assert(first.hostArrivalNs <= static_cast<uint64_t>(after.tv_sec) * 1000000000ULL + after.tv_nsec);
     auto repeated = glove.GetRawSkeleton("right");
@@ -49,6 +55,14 @@ int main() {
     assert(glove.GetRawSkeleton("right").sequence == 2);
     assert(glove.DrainSkeletonEvents().size() == 2);
     assert(glove.SkeletonEventsDropped() == 0);
+
+    glove.SetCaptureEnabled(false);
+    const auto readsBeforePause = skeletonReads;
+    ManusGlove::OnRawSkeletonStreamCallback(&info);
+    assert(skeletonReads == readsBeforePause);
+    assert(glove.GetRawSkeleton("right").sequence == 2);
+    assert(glove.DrainSkeletonEvents().empty());
+    glove.SetCaptureEnabled(true);
 
     // Publish and pull concurrently; each array must match its source metadata.
     std::thread producer([&] {
@@ -86,4 +100,5 @@ int main() {
     glove.SetRecordingEnabled(true);
     ManusGlove::OnRawSkeletonStreamCallback(&info);
     assert(glove.DrainSkeletonEvents().size() == 1);
+    ManusGlove::s_Instance = nullptr;
 }

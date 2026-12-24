@@ -28,6 +28,7 @@ namespace manus_glove
 struct SkeletonSnapshot
 {
     std::vector<float> data; ///< rows*cols floats, row-major
+    std::vector<uint32_t> nodeIds; ///< SkeletonNode.id for each data row; never infer from row index
     int rows = 0;            ///< node count (typically 26)
     int cols = 10;
     uint32_t gloveId = 0;
@@ -97,8 +98,12 @@ public:
 
     /// @brief Shut the SDK down. Safe to call multiple times.
     void Disconnect();
+    /// Non-blocking cooperative cancellation; vendor initialization/shutdown may still block.
+    void RequestDisconnect() { m_StopRequested.store(true); }
 
-    bool IsConnected() const { return m_Connected; }
+    bool IsConnected() const { return m_Connected && !m_StopRequested; }
+
+    std::string GetLastConnectionError();
 
     /// @brief Whether the current connection delivers world (global) coordinates.
     bool IsWorldCoordinates() const { return m_WorldCoordinates; }
@@ -107,6 +112,7 @@ public:
     SkeletonSnapshot GetRawSkeleton(const std::string& p_Side);
     std::vector<SkeletonEvent> DrainSkeletonEvents();
     void SetRecordingEnabled(bool enabled);
+    void SetCaptureEnabled(bool enabled);
     uint64_t SkeletonEventsDropped() const { return m_SkeletonEventsDropped.load(); }
 
     /// @brief Latest merged ergonomics for both hands: 40 floats.
@@ -133,27 +139,34 @@ public:
     std::vector<DebugEvent> GetDebugEvents(bool p_Clear = true);
 
 private:
-    static ManusGlove* s_Instance;
+    static std::atomic<ManusGlove*> s_Instance;
 
     // ---- SDK callbacks (run on SDK threads) ----
     static void OnLogCallback(LogSeverity p_Severity, const char* const p_Log, uint32_t p_Length);
+    static void OnDisconnectedCallback(const ManusHost* const p_Host);
     static void OnSystemStreamCallback(const SystemMessage* const p_SystemMessage);
     static void OnRawSkeletonStreamCallback(const SkeletonStreamInfo* const p_Info);
     static void OnLandscapeStreamCallback(const Landscape* const p_Landscape);
     static void OnErgonomicsStreamCallback(const ErgonomicsStream* const p_Ergo);
 
+    bool CheckConnectionStep(const char* step, SDKReturnCode result);
     bool InitializeSdk(const std::string& p_Mode, bool p_WorldCoordinates);
     bool ConnectToFirstHost(bool p_LoopbackOnly, int p_TimeoutSeconds);
     void WaitForStartupDiagnostics(int p_TimeoutSeconds);
     void PrintStartupDiagnostics();
+    void ClearCachedData();
     void PushDebugEvent(DebugEvent p_Event);
     uint64_t ElapsedMs() const;
     uint32_t GloveIdForSide(int p_Side); // p_Side: Side_Left / Side_Right
 
     static constexpr size_t kMaxDebugEvents = 300;
 
-    bool m_Connected = false;
-    bool m_WorldCoordinates = false;
+    std::mutex m_LifecycleMutex;
+    std::string m_LastConnectionError;
+    std::atomic<bool> m_Connected{false};
+    std::atomic<bool> m_WorldCoordinates{false};
+    std::atomic<bool> m_StopRequested{false};
+    bool m_Initialized = false; // guarded by m_LifecycleMutex
     bool m_Integrated = false;
     std::chrono::steady_clock::time_point m_StartTime;
 
@@ -181,6 +194,7 @@ private:
     std::deque<SkeletonEvent> m_SkeletonEvents;
     std::atomic<uint64_t> m_SkeletonEventsDropped{0};
     std::atomic<bool> m_RecordingEnabled{true};
+    std::atomic<bool> m_CaptureEnabled{true};
 
     // Ergonomics, per-side 40-arrays (each glove fills its own half).
     std::mutex m_ErgoMutex;
