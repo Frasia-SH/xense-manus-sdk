@@ -32,6 +32,7 @@ py::dict SnapshotToDict(const SkeletonSnapshot& s)
 {
     py::dict d;
     d["skeleton"] = SnapshotToArray(s);
+    d["node_ids"] = s.nodeIds;
     d["sequence"] = s.sequence;
     d["host_arrival_ns"] = s.hostArrivalNs;
     d["host_clock_domain"] = "host_monotonic";
@@ -75,6 +76,10 @@ PYBIND11_MODULE(manus_glove, m)
              "world_coordinates: True=global, False=local (fixed for this connection).")
         .def("disconnect", &ManusGlove::Disconnect,
              py::call_guard<py::gil_scoped_release>())
+        .def("request_disconnect", &ManusGlove::RequestDisconnect,
+             "Request cooperative cancellation without waiting for the SDK thread.")
+        .def("get_last_connection_error", &ManusGlove::GetLastConnectionError,
+             py::call_guard<py::gil_scoped_release>())
         .def("is_connected", &ManusGlove::IsConnected)
         .def("is_world_coordinates", &ManusGlove::IsWorldCoordinates)
         .def("get_glove_id", &ManusGlove::GetGloveId, py::arg("side"))
@@ -84,6 +89,9 @@ PYBIND11_MODULE(manus_glove, m)
                      throw std::invalid_argument("vibration powers must contain 5 values");
                  std::array<float, 5> values{};
                  std::copy(powers.begin(), powers.end(), values.begin());
+                 // Haptics are sent from the control loop; do not block other
+                 // Python threads while Manus Core handles the request.
+                 py::gil_scoped_release release;
                  return self.VibrateFingers(side, values);
              },
              py::arg("side"), py::arg("powers"),
@@ -103,6 +111,7 @@ PYBIND11_MODULE(manus_glove, m)
             d["events_dropped"] = self.SkeletonEventsDropped();
             return d;
         })
+        .def("set_capture_enabled", &ManusGlove::SetCaptureEnabled, py::arg("enabled"))
         .def("set_recording_enabled", &ManusGlove::SetRecordingEnabled, py::arg("enabled"))
         .def("drain_recording_events", [](ManusGlove& self) {
             py::list out;
@@ -153,6 +162,7 @@ PYBIND11_MODULE(manus_glove, m)
              "Merged ergonomics for both hands as a (40,) float array "
              "([0:20]=left, [20:40]=right).")
         .def("get_node_info", &ManusGlove::GetNodeInfo, py::arg("side"),
+             py::call_guard<py::gil_scoped_release>(),
              "Static node hierarchy for one hand (list of NodeInfo).")
         .def("drain_debug_events",
              [](ManusGlove& self) {
@@ -179,6 +189,7 @@ PYBIND11_MODULE(manus_glove, m)
              [](ManusGlove& self, const std::string& side, py::bytes data) {
                  std::string s = data; // copy bytes
                  std::vector<uint8_t> buf(s.begin(), s.end());
+                 py::gil_scoped_release release;
                  return self.SetCalibration(side, buf);
              },
              py::arg("side"), py::arg("mcal_bytes"),

@@ -7,13 +7,13 @@
 #include <cstring>
 #include <cmath>
 #include <iostream>
-#include <memory>
+#include <stdexcept>
 #include <thread>
 
 namespace manus_glove
 {
 
-ManusGlove* ManusGlove::s_Instance = nullptr;
+std::atomic<ManusGlove*> ManusGlove::s_Instance{nullptr};
 
 namespace
 {
@@ -89,31 +89,7 @@ const char* SystemMessageTypeName(SystemMessageType p_Type)
     case SystemMessageType::SystemMessageType_GloveSanityErrorQCInterCPU:
         return "GloveSanityErrorQCInterCPU";
     default:
-        return "Other";
-    }
-}
-
-bool IsDiagnosticSystemMessage(SystemMessageType p_Type)
-{
-    switch (p_Type)
-    {
-    case SystemMessageType::SystemMessageType_LibDebugReplugDongle:
-    case SystemMessageType::SystemMessageType_LibDebugRxStall:
-    case SystemMessageType::SystemMessageType_LibDebugTxStall:
-    case SystemMessageType::SystemMessageType_SessionRefusedDueToLicenseIssue:
-    case SystemMessageType::SystemMessageType_SessionConnectionVersionMismatch:
-    case SystemMessageType::SystemMessageType_DeprecatedLicense:
-    case SystemMessageType::SystemMessageType_GloveSanityErrorPSOCInit:
-    case SystemMessageType::SystemMessageType_GloveSanityErrorQCBatV:
-    case SystemMessageType::SystemMessageType_GloveSanityErrorQCLRACalib:
-    case SystemMessageType::SystemMessageType_GloveSanityErrorQCFlexInit:
-    case SystemMessageType::SystemMessageType_GloveSanityErrorQCIMUInit:
-    case SystemMessageType::SystemMessageType_GloveSanityErrorQCIMUCalib:
-    case SystemMessageType::SystemMessageType_GloveSanityErrorQCID:
-    case SystemMessageType::SystemMessageType_GloveSanityErrorQCInterCPU:
-        return true;
-    default:
-        return false;
+        return nullptr;
     }
 }
 
@@ -161,62 +137,101 @@ void PrintGloveStartupStatus(const char* p_Label, const GloveStartupStatus& p_St
 ManusGlove::ManusGlove()
 {
     m_StartTime = std::chrono::steady_clock::now();
-    s_Instance = this;
 }
 
 ManusGlove::~ManusGlove()
 {
     Disconnect();
-    if (s_Instance == this)
-        s_Instance = nullptr;
 }
 
 bool ManusGlove::Connect(const std::string& p_Mode, bool p_WorldCoordinates, int p_TimeoutSeconds)
 {
+    std::lock_guard<std::mutex> t_LifecycleLock(m_LifecycleMutex);
+    if (m_StopRequested.load())
+        return false;
+    if (p_Mode != "integrated" && p_Mode != "local" && p_Mode != "remote")
+        throw std::invalid_argument("Manus mode must be integrated, local, or remote");
     if (m_Connected)
         return true;
 
-    if (!InitializeSdk(p_Mode, p_WorldCoordinates))
+    ManusGlove* expected = nullptr;
+    if (!s_Instance.compare_exchange_strong(expected, this))
     {
-        CoreSdk_ShutDown();
+        m_LastConnectionError = "Manus SDK already has an active connection";
         return false;
     }
-
-    const bool t_Loopback = (p_Mode == "local");
-    if (!ConnectToFirstHost(t_Loopback, p_TimeoutSeconds))
+    m_LastConnectionError.clear();
+    bool success = InitializeSdk(p_Mode, p_WorldCoordinates);
+    if (success && !m_StopRequested)
     {
-        CoreSdk_ShutDown();
-        return false;
+        if (m_Integrated)
+        {
+            // The 3.1.1 CoreLite implementation starts its embedded session in
+            // ConnectToHost. Its host list contains a single synthetic entry.
+            ManusHost host{};
+            ManusHost_Init(&host);
+            success = CheckConnectionStep("CoreSdk_ConnectToHost (integrated)", CoreSdk_ConnectToHost(host));
+        }
+        else
+            success = ConnectToFirstHost(p_Mode == "local", p_TimeoutSeconds);
     }
+    if (success && !m_StopRequested)
+    {
+        CoreSdk_SetRawSkeletonHandMotion(HandMotion::HandMotion_Auto);
+        m_WorldCoordinates = p_WorldCoordinates;
+        m_Connected = true;
+        WaitForStartupDiagnostics(3);
+        if (IsConnected())
+        {
+            PrintStartupDiagnostics();
+            return true;
+        }
+    }
+    if (m_LastConnectionError.empty())
+        m_LastConnectionError = "connection interrupted";
+    m_Connected = false;
+    if (m_Initialized)
+        CoreSdk_ShutDown();
+    m_Initialized = false;
+    ClearCachedData();
+    s_Instance = nullptr;
+    return false;
+}
 
-    // Optional: let the SDK pick hand motion source automatically.
-    CoreSdk_SetRawSkeletonHandMotion(HandMotion::HandMotion_Auto);
+bool ManusGlove::CheckConnectionStep(const char* step, SDKReturnCode result)
+{
+    if (result == SDKReturnCode::SDKReturnCode_Success)
+        return true;
+    m_LastConnectionError = std::string(step) + " code=" + std::to_string(static_cast<int>(result));
+    return false;
+}
 
-    m_WorldCoordinates = p_WorldCoordinates;
-    m_Connected = true;
-    WaitForStartupDiagnostics(3);
-    PrintStartupDiagnostics();
-    return true;
+std::string ManusGlove::GetLastConnectionError()
+{
+    std::lock_guard<std::mutex> lock(m_LifecycleMutex);
+    return m_LastConnectionError;
 }
 
 bool ManusGlove::InitializeSdk(const std::string& p_Mode, bool p_WorldCoordinates)
 {
     m_Integrated = (p_Mode == "integrated");
-
     SDKReturnCode t_Init = m_Integrated ? CoreSdk_InitializeIntegrated()
                                         : CoreSdk_InitializeCore();
-    if (t_Init != SDKReturnCode::SDKReturnCode_Success)
+    if (!CheckConnectionStep(m_Integrated ? "CoreSdk_InitializeIntegrated" : "CoreSdk_InitializeCore", t_Init))
         return false;
+    m_Initialized = true;
 
-    if (CoreSdk_RegisterCallbackForOnLog(*OnLogCallback) != SDKReturnCode::SDKReturnCode_Success)
+    if (!CheckConnectionStep("CoreSdk_RegisterCallbackForOnLog", CoreSdk_RegisterCallbackForOnLog(*OnLogCallback)))
         return false;
-    if (CoreSdk_RegisterCallbackForSystemStream(*OnSystemStreamCallback) != SDKReturnCode::SDKReturnCode_Success)
+    if (!CheckConnectionStep("CoreSdk_RegisterCallbackForOnDisconnect", CoreSdk_RegisterCallbackForOnDisconnect(*OnDisconnectedCallback)))
         return false;
-    if (CoreSdk_RegisterCallbackForRawSkeletonStream(*OnRawSkeletonStreamCallback) != SDKReturnCode::SDKReturnCode_Success)
+    if (!CheckConnectionStep("CoreSdk_RegisterCallbackForSystemStream", CoreSdk_RegisterCallbackForSystemStream(*OnSystemStreamCallback)))
         return false;
-    if (CoreSdk_RegisterCallbackForLandscapeStream(*OnLandscapeStreamCallback) != SDKReturnCode::SDKReturnCode_Success)
+    if (!CheckConnectionStep("CoreSdk_RegisterCallbackForRawSkeletonStream", CoreSdk_RegisterCallbackForRawSkeletonStream(*OnRawSkeletonStreamCallback)))
         return false;
-    if (CoreSdk_RegisterCallbackForErgonomicsStream(*OnErgonomicsStreamCallback) != SDKReturnCode::SDKReturnCode_Success)
+    if (!CheckConnectionStep("CoreSdk_RegisterCallbackForLandscapeStream", CoreSdk_RegisterCallbackForLandscapeStream(*OnLandscapeStreamCallback)))
+        return false;
+    if (!CheckConnectionStep("CoreSdk_RegisterCallbackForErgonomicsStream", CoreSdk_RegisterCallbackForErgonomicsStream(*OnErgonomicsStreamCallback)))
         return false;
 
     // Coordinate system: z-up, x-from-viewer, right-handed, meters.
@@ -229,7 +244,7 @@ bool ManusGlove::InitializeSdk(const std::string& p_Mode, bool p_WorldCoordinate
     t_VUH.view = AxisView::AxisView_XFromViewer;
     t_VUH.unitScale = 1.0f; // meters
 
-    if (CoreSdk_InitializeCoordinateSystemWithVUH(t_VUH, p_WorldCoordinates) != SDKReturnCode::SDKReturnCode_Success)
+    if (!CheckConnectionStep("CoreSdk_InitializeCoordinateSystemWithVUH", CoreSdk_InitializeCoordinateSystemWithVUH(t_VUH, p_WorldCoordinates)))
         return false;
 
     return true;
@@ -241,22 +256,28 @@ bool ManusGlove::ConnectToFirstHost(bool p_LoopbackOnly, int p_TimeoutSeconds)
 
     do
     {
-        if (CoreSdk_LookForHosts(1, p_LoopbackOnly) == SDKReturnCode::SDKReturnCode_Success)
+        if (m_StopRequested.load())
+            return false;
+        uint32_t count = 0;
+        if (CheckConnectionStep("CoreSdk_LookForHosts", CoreSdk_LookForHosts(1, p_LoopbackOnly))
+            && CheckConnectionStep("CoreSdk_GetNumberOfAvailableHostsFound", CoreSdk_GetNumberOfAvailableHostsFound(&count)))
         {
-            uint32_t t_NumHosts = 0;
-            if (CoreSdk_GetNumberOfAvailableHostsFound(&t_NumHosts) == SDKReturnCode::SDKReturnCode_Success
-                && t_NumHosts > 0)
+            if (count == 0)
+                m_LastConnectionError = "no Manus Core hosts found";
+            else
             {
-                std::unique_ptr<ManusHost[]> t_Hosts(new ManusHost[t_NumHosts]);
-                if (CoreSdk_GetAvailableHostsFound(t_Hosts.get(), t_NumHosts) == SDKReturnCode::SDKReturnCode_Success)
+                std::vector<ManusHost> hosts(count);
+                if (CheckConnectionStep("CoreSdk_GetAvailableHostsFound", CoreSdk_GetAvailableHostsFound(hosts.data(), count))
+                    && !m_StopRequested
+                    && CheckConnectionStep("CoreSdk_ConnectToHost", CoreSdk_ConnectToHost(hosts.front())))
                 {
-                    SDKReturnCode t_Conn = CoreSdk_ConnectToHost(t_Hosts[0]);
-                    if (t_Conn == SDKReturnCode::SDKReturnCode_Success)
-                        return true;
+                    m_LastConnectionError.clear();
+                    return true;
                 }
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        for (int t_Wait = 0; t_Wait < 10 && !m_StopRequested.load(); ++t_Wait)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
     } while (std::chrono::steady_clock::now() < t_Deadline);
 
     return false;
@@ -292,7 +313,7 @@ void ManusGlove::WaitForStartupDiagnostics(int p_TimeoutSeconds)
 {
     const auto t_Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(p_TimeoutSeconds);
 
-    while (std::chrono::steady_clock::now() < t_Deadline)
+    while (!m_StopRequested.load() && std::chrono::steady_clock::now() < t_Deadline)
     {
         bool t_HasLandscape = false;
         bool t_HasAnyGlove = false;
@@ -386,11 +407,21 @@ void ManusGlove::PrintStartupDiagnostics()
 
 void ManusGlove::Disconnect()
 {
-    if (!m_Connected)
-        return;
-    CoreSdk_ShutDown();
+    RequestDisconnect();
+    std::lock_guard<std::mutex> t_LifecycleLock(m_LifecycleMutex);
     m_Connected = false;
+    if (m_Initialized)
+    {
+        CoreSdk_ShutDown();
+        m_Initialized = false;
+        s_Instance = nullptr;
+    }
+    ClearCachedData();
+    m_StopRequested = false;
+}
 
+void ManusGlove::ClearCachedData()
+{
     {
         std::lock_guard<std::mutex> t_LandscapeLock(m_LandscapeMutex);
         m_LeftGloveId = 0;
@@ -406,6 +437,10 @@ void ManusGlove::Disconnect()
         m_LeftSkeleton = SkeletonSnapshot{};
         m_RightSkeleton = SkeletonSnapshot{};
         m_RawSkeletonFrameCount = 0;
+    }
+    {
+        std::lock_guard<std::mutex> t_EventLock(m_SkeletonEventsMutex);
+        m_SkeletonEvents.clear();
     }
     {
         std::lock_guard<std::mutex> t_ErgoLock(m_ErgoMutex);
@@ -434,6 +469,7 @@ uint32_t ManusGlove::GetGloveId(const std::string& p_Side)
 
 int ManusGlove::VibrateFingers(const std::string& p_Side, const std::array<float, 5>& p_Powers)
 {
+    std::lock_guard<std::mutex> t_LifecycleLock(m_LifecycleMutex);
     const uint32_t t_GloveId = GetGloveId(p_Side);
     if (!m_Connected || t_GloveId == 0)
         return -1;
@@ -450,9 +486,25 @@ int ManusGlove::VibrateFingers(const std::string& p_Side, const std::array<float
 // Callbacks (SDK threads). They only touch C++ members under mutexes — no Python interaction.
 // ------------------------------------------------------------------------------------------------
 
+void ManusGlove::OnDisconnectedCallback(const ManusHost* const)
+{
+    ManusGlove* const t_Instance = s_Instance.load();
+    if (!t_Instance)
+        return;
+    t_Instance->m_Connected = false;
+    t_Instance->RequestDisconnect();
+    t_Instance->ClearCachedData();
+    DebugEvent t_Event;
+    t_Event.source = "connection";
+    t_Event.typeName = "disconnected";
+    t_Event.message = "Manus SDK disconnected";
+    t_Instance->PushDebugEvent(std::move(t_Event));
+}
+
 void ManusGlove::OnLogCallback(LogSeverity p_Severity, const char* const p_Log, uint32_t p_Length)
 {
-    if (!s_Instance || p_Log == nullptr)
+    ManusGlove* const t_Instance = s_Instance.load();
+    if (!t_Instance || p_Log == nullptr)
         return;
 
     std::string t_Message(p_Log, p_Log + p_Length);
@@ -467,29 +519,32 @@ void ManusGlove::OnLogCallback(LogSeverity p_Severity, const char* const p_Log, 
     t_Event.severity = static_cast<int>(p_Severity);
     t_Event.severityName = LogSeverityName(p_Severity);
     t_Event.message = std::move(t_Message);
-    s_Instance->PushDebugEvent(std::move(t_Event));
+    t_Instance->PushDebugEvent(std::move(t_Event));
 }
 
 void ManusGlove::OnSystemStreamCallback(const SystemMessage* const p_SystemMessage)
 {
-    if (!s_Instance || p_SystemMessage == nullptr)
+    ManusGlove* const t_Instance = s_Instance.load();
+    if (!t_Instance || p_SystemMessage == nullptr)
         return;
 
-    if (!IsDiagnosticSystemMessage(p_SystemMessage->type))
+    const char* name = SystemMessageTypeName(p_SystemMessage->type);
+    if (!name)
         return;
 
     DebugEvent t_Event;
     t_Event.source = "system";
     t_Event.type = static_cast<int>(p_SystemMessage->type);
-    t_Event.typeName = SystemMessageTypeName(p_SystemMessage->type);
+    t_Event.typeName = name;
     t_Event.message = p_SystemMessage->infoString;
     t_Event.infoUInt = p_SystemMessage->infoUInt;
-    s_Instance->PushDebugEvent(std::move(t_Event));
+    t_Instance->PushDebugEvent(std::move(t_Event));
 }
 
 void ManusGlove::OnLandscapeStreamCallback(const Landscape* const p_Landscape)
 {
-    if (!s_Instance || p_Landscape == nullptr)
+    ManusGlove* const t_Instance = s_Instance.load();
+    if (!t_Instance || p_Landscape == nullptr)
         return;
 
     uint32_t t_Left = 0;
@@ -511,19 +566,24 @@ void ManusGlove::OnLandscapeStreamCallback(const Landscape* const p_Landscape)
         }
     }
 
-    std::lock_guard<std::mutex> t_Lock(s_Instance->m_LandscapeMutex);
-    s_Instance->m_LeftGloveId = t_Left;
-    s_Instance->m_RightGloveId = t_Right;
-    s_Instance->m_LandscapeGloveCount = p_Landscape->gloveDevices.gloveCount;
-    s_Instance->m_LandscapeDongleCount = p_Landscape->gloveDevices.dongleCount;
-    s_Instance->m_LandscapeReceived = true;
-    s_Instance->m_LeftStartupStatus = t_LeftStatus;
-    s_Instance->m_RightStartupStatus = t_RightStatus;
+    std::lock_guard<std::mutex> t_Lock(t_Instance->m_LandscapeMutex);
+    if (t_Instance->m_StopRequested.load())
+        return;
+    t_Instance->m_LeftGloveId = t_Left;
+    t_Instance->m_RightGloveId = t_Right;
+    t_Instance->m_LandscapeGloveCount = p_Landscape->gloveDevices.gloveCount;
+    t_Instance->m_LandscapeDongleCount = p_Landscape->gloveDevices.dongleCount;
+    t_Instance->m_LandscapeReceived = true;
+    t_Instance->m_LeftStartupStatus = t_LeftStatus;
+    t_Instance->m_RightStartupStatus = t_RightStatus;
 }
 
 void ManusGlove::OnRawSkeletonStreamCallback(const SkeletonStreamInfo* const p_Info)
 {
-    if (!s_Instance || p_Info == nullptr)
+    ManusGlove* const t_Instance = s_Instance.load();
+    if (!t_Instance || p_Info == nullptr)
+        return;
+    if (t_Instance->m_StopRequested.load() || !t_Instance->m_CaptureEnabled.load())
         return;
     // Explicitly the same Linux clock as Python time.monotonic_ns(), not a
     // std::chrono epoch assumption or a hardware capture timestamp.
@@ -534,9 +594,9 @@ void ManusGlove::OnRawSkeletonStreamCallback(const SkeletonStreamInfo* const p_I
     // Resolve side ids once for this callback.
     uint32_t t_LeftId, t_RightId;
     {
-        std::lock_guard<std::mutex> t_Lock(s_Instance->m_LandscapeMutex);
-        t_LeftId = s_Instance->m_LeftGloveId;
-        t_RightId = s_Instance->m_RightGloveId;
+        std::lock_guard<std::mutex> t_Lock(t_Instance->m_LandscapeMutex);
+        t_LeftId = t_Instance->m_LeftGloveId;
+        t_RightId = t_Instance->m_RightGloveId;
     }
 
     for (uint32_t s = 0; s < p_Info->skeletonsCount; s++)
@@ -558,8 +618,10 @@ void ManusGlove::OnRawSkeletonStreamCallback(const SkeletonStreamInfo* const p_I
         t_Snap.hostArrivalNs = static_cast<uint64_t>(t_ArrivalNs);
         t_Snap.sourceTimestampRaw = t_SkelInfo.publishTime.time;
         t_Snap.data.reserve(static_cast<size_t>(t_Snap.rows) * 10);
+        t_Snap.nodeIds.reserve(t_SkelInfo.nodesCount);
         for (const SkeletonNode& n : t_Nodes)
         {
+            t_Snap.nodeIds.push_back(n.id);
             t_Snap.data.push_back(n.transform.position.x);
             t_Snap.data.push_back(n.transform.position.y);
             t_Snap.data.push_back(n.transform.position.z);
@@ -577,24 +639,27 @@ void ManusGlove::OnRawSkeletonStreamCallback(const SkeletonStreamInfo* const p_I
         if (!t_Right && !(t_LeftId != 0 && t_SkelInfo.gloveId == t_LeftId))
             continue;
         {
-            std::lock_guard<std::mutex> t_Lock(s_Instance->m_SkeletonMutex);
-            auto& t_Cache = t_Right ? s_Instance->m_RightSkeleton : s_Instance->m_LeftSkeleton;
+            std::lock_guard<std::mutex> t_Lock(t_Instance->m_SkeletonMutex);
+            if (t_Instance->m_StopRequested.load() || !t_Instance->m_CaptureEnabled.load())
+                return;
+            auto& t_Cache = t_Right ? t_Instance->m_RightSkeleton : t_Instance->m_LeftSkeleton;
             t_Snap.sequence = t_Cache.sequence + 1;
             t_Cache = t_Snap;
-            s_Instance->m_RawSkeletonFrameCount++;
+            t_Instance->m_RawSkeletonFrameCount++;
         }
         // Diagnostics never wait for the Python drain and never perform I/O.
-        if (!s_Instance->m_RecordingEnabled.load())
+        if (!t_Instance->m_RecordingEnabled.load())
             continue;
-        std::unique_lock<std::mutex> t_EventLock(s_Instance->m_SkeletonEventsMutex, std::try_to_lock);
+        std::unique_lock<std::mutex> t_EventLock(t_Instance->m_SkeletonEventsMutex, std::try_to_lock);
         if (!t_EventLock.owns_lock())
-            s_Instance->m_SkeletonEventsDropped.fetch_add(1);
-        else if (!s_Instance->m_RecordingEnabled.load())
+            t_Instance->m_SkeletonEventsDropped.fetch_add(1);
+        else if (!t_Instance->m_RecordingEnabled.load() || t_Instance->m_StopRequested.load()
+                 || !t_Instance->m_CaptureEnabled.load())
             continue;
-        else if (s_Instance->m_SkeletonEvents.size() >= kMaxSkeletonEvents)
-            s_Instance->m_SkeletonEventsDropped.fetch_add(1);
+        else if (t_Instance->m_SkeletonEvents.size() >= kMaxSkeletonEvents)
+            t_Instance->m_SkeletonEventsDropped.fetch_add(1);
         else
-            s_Instance->m_SkeletonEvents.push_back({t_Right ? "right" : "left", std::move(t_Snap)});
+            t_Instance->m_SkeletonEvents.push_back({t_Right ? "right" : "left", std::move(t_Snap)});
     }
 }
 
@@ -619,20 +684,30 @@ void ManusGlove::SetRecordingEnabled(bool enabled)
     m_RecordingEnabled = enabled;
 }
 
+void ManusGlove::SetCaptureEnabled(bool enabled)
+{
+    // Finish any cache publication already in flight before acknowledging pause.
+    std::scoped_lock lock(m_SkeletonMutex, m_SkeletonEventsMutex, m_ErgoMutex);
+    m_CaptureEnabled.store(enabled);
+}
+
 void ManusGlove::OnErgonomicsStreamCallback(const ErgonomicsStream* const p_Ergo)
 {
-    if (!s_Instance || p_Ergo == nullptr)
+    ManusGlove* const t_Instance = s_Instance.load();
+    if (!t_Instance || p_Ergo == nullptr || !t_Instance->m_CaptureEnabled.load())
         return;
 
     uint32_t t_LeftId, t_RightId;
     {
-        std::lock_guard<std::mutex> t_Lock(s_Instance->m_LandscapeMutex);
-        t_LeftId = s_Instance->m_LeftGloveId;
-        t_RightId = s_Instance->m_RightGloveId;
+        std::lock_guard<std::mutex> t_Lock(t_Instance->m_LandscapeMutex);
+        t_LeftId = t_Instance->m_LeftGloveId;
+        t_RightId = t_Instance->m_RightGloveId;
     }
 
-    std::lock_guard<std::mutex> t_Lock(s_Instance->m_ErgoMutex);
-    s_Instance->m_ErgonomicsFrameCount++;
+    std::lock_guard<std::mutex> t_Lock(t_Instance->m_ErgoMutex);
+    if (t_Instance->m_StopRequested.load() || !t_Instance->m_CaptureEnabled.load())
+        return;
+    t_Instance->m_ErgonomicsFrameCount++;
     for (uint32_t i = 0; i < p_Ergo->dataCount; i++)
     {
         const ErgonomicsData& t_Data = p_Ergo->data[i];
@@ -641,13 +716,13 @@ void ManusGlove::OnErgonomicsStreamCallback(const ErgonomicsStream* const p_Ergo
 
         if (t_RightId != 0 && t_Data.id == t_RightId)
         {
-            std::memcpy(s_Instance->m_RightErgo.data(), t_Data.data, sizeof(t_Data.data));
-            s_Instance->m_RightErgoValid = true;
+            std::memcpy(t_Instance->m_RightErgo.data(), t_Data.data, sizeof(t_Data.data));
+            t_Instance->m_RightErgoValid = true;
         }
         else if (t_LeftId != 0 && t_Data.id == t_LeftId)
         {
-            std::memcpy(s_Instance->m_LeftErgo.data(), t_Data.data, sizeof(t_Data.data));
-            s_Instance->m_LeftErgoValid = true;
+            std::memcpy(t_Instance->m_LeftErgo.data(), t_Data.data, sizeof(t_Data.data));
+            t_Instance->m_LeftErgoValid = true;
         }
     }
 }
@@ -680,7 +755,10 @@ std::array<float, ErgonomicsDataType_MAX_SIZE> ManusGlove::GetErgonomics()
 
 std::vector<NodeInfoOut> ManusGlove::GetNodeInfo(const std::string& p_Side)
 {
+    std::lock_guard<std::mutex> t_LifecycleLock(m_LifecycleMutex);
     std::vector<NodeInfoOut> t_Out;
+    if (!m_Connected)
+        return t_Out;
     const uint32_t t_GloveId = GloveIdForSide(SideFromString(p_Side));
     if (t_GloveId == 0)
         return t_Out;
@@ -710,6 +788,7 @@ std::vector<NodeInfoOut> ManusGlove::GetNodeInfo(const std::string& p_Side)
 
 int ManusGlove::SetCalibration(const std::string& p_Side, const std::vector<uint8_t>& p_Bytes)
 {
+    std::lock_guard<std::mutex> t_LifecycleLock(m_LifecycleMutex);
     if (!m_Connected)
         return -1;
 
